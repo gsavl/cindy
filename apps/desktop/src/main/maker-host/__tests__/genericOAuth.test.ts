@@ -5,7 +5,7 @@ import { providerPresetOAuth } from '@cindy/model-providers';
  * 覆盖（存储 / fetch / 时钟注入，不联网、不触电 Electron）：
  *   - blob 缓存读写、has/logout 语义；
  *   - 临期单飞刷新：refresh_token 交换、登出竞态不回写、并发只刷一次；
- *   - readCachedGenericOAuthAccessToken 同步返回 + 临期触发后台刷新；
+ *   - 请求等待刷新，状态读取不启动刷新；
  *   - discoverGenericOAuthModels 解析 OpenAI /models 形状 + 失败回 null；
  *   - buildRouteDecision 的 oauth-token 分支（Bearer 覆盖、cc 抹 x-api-key、codex 抹 OpenAI
  *     账号元数据头、无 token passthrough）；
@@ -15,8 +15,9 @@ import { providerPresetOAuth } from '@cindy/model-providers';
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
-import type { OAuthProviderDescriptor, ProviderView } from '@cindy/model-providers';
+import type { CustomProviderConfig, OAuthProviderDescriptor, ProviderView } from '@cindy/model-providers';
 import { fetchSavedOAuthProviderModels } from '../provider-model-fetch.js';
+import { createModelSourceRevalidator } from '../model-source-revalidation.js';
 
 import {
   parseModelsListResponse,
@@ -27,6 +28,7 @@ import {
   logoutGenericOAuth,
   removeGenericOAuthCredentialsReversibly,
   readCachedGenericOAuthAccessToken,
+  readGenericOAuthAccessToken,
   refreshGenericOAuthIfNeeded,
   discoverGenericOAuthModels,
   resetGenericOAuthMemoryCache,
@@ -35,6 +37,7 @@ import {
 } from '../generic-oauth.desktop.js';
 import {
   buildRouteDecision,
+  beginProviderRouteMutation,
   isHostInjectedAuthSession,
   setOAuthTokenReader,
   resolveSessionRouteDecision,
@@ -83,7 +86,7 @@ function memStorage(): GenericOAuthStorage & { map: Map<string, string> } {
 let storage = memStorage();
 let nowMs = 1_000_000;
 let fetchCalls: { url: string; body?: string; headers?: Record<string, string> }[] = [];
-let fetchResponder: (url: string) => Response = () => new Response('{}', { status: 500 });
+let fetchResponder: (url: string) => Response | Promise<Response> = () => new Response('{}', { status: 500 });
 let openedUrls: string[] = [];
 
 beforeEach(() => {
@@ -130,9 +133,12 @@ describe('Copilot account-specific model discovery (#6663)', () => {
     fetchResponder = () => new Response('{"data":[{"id":"test-model"}]}');
     const original = 'https://api.individual.githubcopilot.com';
     const expected = `https://api.${account}.githubcopilot.com/models`;
-    const automatic = await discoverGenericOAuthModels('copilot-account', oauth, `${original}/models`, 'pi');
+    // Regression: login derives the URL from the preset, unlike the old fixture
+    // which supplied /models and concealed the erroneous /v1/models request.
+    const automatic = await discoverGenericOAuthModels('copilot-account', oauth, deriveModelsDiscoveryUrl(original), 'pi');
     expect(automatic).toMatchObject([{ id: 'test-model' }]);
     expect(fetchCalls.map(call => call.url)).toEqual([expected]);
+    expect(fetchCalls[0].headers).toMatchObject({ 'copilot-integration-id': 'vscode-chat' });
   });
 
   it.each(['individual', 'business', 'enterprise'] as const)('uses the %s account host when refreshing saved model lists', async account => {
@@ -145,12 +151,12 @@ describe('Copilot account-specific model discovery (#6663)', () => {
     const provider: ProviderView = {
       id: 'copilot-account', name: 'Copilot', source: 'user', connected: true,
       auth: { method: 'oauth', oauth }, agents: ['pi'], models: {},
-      routing: { pi: { upstream: original, modelsUrl: `${original}/models`, authStrategy: 'oauth-token', wireProtocol: 'openai-chat' } },
+      routing: { pi: { upstream: original, authStrategy: 'oauth-token', wireProtocol: 'openai-chat' } },
     };
     const saved = await fetchSavedOAuthProviderModels(provider, 'pi', 'copilot-account', () => true,
       async (url, init) => {
         requests.push(String(url));
-        expect(init?.headers).toEqual({ authorization: `Bearer ${token}` });
+        expect(init?.headers).toMatchObject({ authorization: `Bearer ${token}`, 'copilot-integration-id': 'vscode-chat' });
         return new Response('{"data":[{"id":"test-model"}]}');
       });
     expect(saved).toMatchObject({ ok: true, models: [{ id: 'test-model' }] });
@@ -169,6 +175,55 @@ describe('Copilot account-specific model discovery (#6663)', () => {
 });
 
 describe('manual model refresh for saved OAuth providers', () => {
+  // #9882 OAuth semaphore finding, unit: real recovery -> OAuth refresh -> HTTP
+  // with injected storage/transport. Earlier concurrency mocks skipped OAuth.
+  // Six expired connections x three runtimes must share token refreshes, keep
+  // combined token/model traffic <=4, and never retry failed tokens in background.
+  it.each([false, true])('bounds recovery token and model requests with token failure=%s', async failToken => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let active = 0; let peak = 0; let tokenRequests = 0; let modelRequests = 0;
+    const network = async (token: boolean) => {
+      if (token) tokenRequests++; else modelRequests++;
+      active++; peak = Math.max(peak, active);
+      try {
+        await gate;
+        return token ? new Response(JSON.stringify({ access_token: 'fake-new', expires_in: 3600 }), { status: failToken ? 503 : 200 })
+          : new Response(JSON.stringify({ data: [{ id: 'one', owned_by: 'A' }] }));
+      } finally { active--; }
+    };
+    configureGenericOAuth({ fetchImpl: async () => network(true) });
+    const configs: CustomProviderConfig[] = Array.from({ length: 6 }, (_, i) => {
+      const id = `bounded-oauth-${i}`;
+      seedBlob(id, { access_token: 'fake-expired', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+      return { id, name: id, auth: { method: 'oauth', oauth: OAUTH }, runtimes: Object.fromEntries(
+        (['claude-code', 'codex', 'pi'] as const).map(agent => [agent, { baseUrl: 'https://api.acme.example/v1',
+          wireProtocol: 'openai-chat', models: [{ id: 'one', name: 'One', discoveredSource: { kind: 'magpie', providerId: 'old' } }],
+        }]),
+      ) };
+    });
+    const revalidate = createModelSourceRevalidator({
+      now: () => nowMs, credentialRevision: () => 0, isMutating: () => false, save: async () => true,
+      fetchModels: async (config, agent, isCurrent, scheduleSourceRecovery) => {
+        const provider: ProviderView = { id: config.id, name: config.name, source: 'user', connected: true,
+          auth: { method: 'oauth', oauth: OAUTH }, agents: [agent], models: {},
+          routing: { [agent]: { upstream: 'https://api.acme.example/v1', wireProtocol: 'openai-chat', authStrategy: 'oauth-token' } },
+        };
+        const result = await fetchSavedOAuthProviderModels(provider, agent, config.id, isCurrent, async () => network(false),
+          undefined, { sourceRecovery: true, requireComplete: true, sourceRecoveryScope: config.id, scheduleSourceRecovery });
+        return result.ok ? result.models ?? null : null;
+      },
+    });
+    const pending = revalidate(configs, 'scope', () => true);
+    try { await vi.waitFor(() => expect(tokenRequests).toBeGreaterThanOrEqual(4)); }
+    finally { release(); await pending; }
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(tokenRequests).toBe(6);
+    // Upstream now rejects expired tokens after failed refresh rather than
+    // sending them to model discovery; successful refresh still reads once.
+    expect(modelRequests).toBe(failToken ? 0 : 6);
+  });
+
   function savedProvider(presetId = 'openrouter'): ProviderView {
     const baseUrl = presetId === 'nous'
       ? 'https://inference-api.nousresearch.com/v1' : 'https://openrouter.ai/api/v1';
@@ -181,6 +236,47 @@ describe('manual model refresh for saved OAuth providers', () => {
       }])),
     };
   }
+
+  // Independent review #9882, unit: real OAuth wrapper + recovery cooldown.
+  // Model HTTP Retry-After coverage missed a throttled token endpoint whose
+  // failure was swallowed before model discovery. Inject clock/HTTP, no waits.
+  it.each([
+    { status: 429, preset: 'nous', repair: false },
+    { status: 503, preset: 'nous', repair: true },
+    { status: 429, preset: 'github-copilot', repair: true },
+  ])('honors token $status Retry-After for $preset with generation repair=$repair', async ({ status, preset, repair }) => {
+    const oauth = providerPresetOAuth(preset)!;
+    seedBlob('throttled', { access_token: 'fake-expired', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    let current = true;
+    configureGenericOAuth({ fetchImpl: async () => {
+      fetchCalls.push({ url: 'token' });
+      if (repair) current = false;
+      return new Response('{}', { status, headers: { 'retry-after': '3600' } });
+    } });
+    const provider = { ...savedProvider('nous'), auth: { method: 'oauth' as const, oauth } };
+    const config: CustomProviderConfig = { id: 'throttled', name: 'Throttled', auth: { method: 'oauth', oauth }, runtimes: { pi: {
+      baseUrl: 'https://api.acme.example/v1', wireProtocol: 'openai-chat', models: [{ id: 'one', name: 'One',
+        discoveredSource: { kind: 'magpie', providerId: 'old' } }],
+    } } };
+    const modelFetch = vi.fn(async () => new Response('{}', { status: 401 }));
+    const revalidate = createModelSourceRevalidator({ now: () => nowMs, credentialRevision: () => 0,
+      isMutating: () => false, save: async () => false,
+      fetchModels: async (_config, agent, isCurrent, scheduleSourceRecovery) => {
+        const result = await fetchSavedOAuthProviderModels(provider, agent, config.id, isCurrent, modelFetch, undefined,
+          { sourceRecovery: true, requireComplete: true, sourceRecoveryScope: 'throttled-owner', scheduleSourceRecovery });
+        return result.retryAt ? { retryAt: result.retryAt } : null;
+      },
+    });
+    await revalidate([config], 'old', () => current, 'owner');
+    expect(fetchCalls).toHaveLength(1);
+    nowMs += 300_000;
+    await revalidate([config], 'new', () => true, 'owner');
+    expect(fetchCalls).toHaveLength(1);
+    expect(modelFetch).not.toHaveBeenCalled();
+    nowMs += 3_300_000;
+    await revalidate([config], 'new', () => true, 'owner');
+    expect(fetchCalls).toHaveLength(2);
+  });
 
   // Unit: refresh must reuse the saved login for both OpenRouter catalogs. The
   // former single-response fixture rejected the speech URL and hid its models.
@@ -214,6 +310,68 @@ describe('manual model refresh for saved OAuth providers', () => {
       expect(JSON.stringify(result)).not.toContain('fake-oauth-access');
     });
   }
+
+  // #9882, unit: production saved-OAuth discovery must inherit the background
+  // first-page byte bound; earlier limit tests only covered direct API fetches.
+  it('bounds the first saved-OAuth background catalog response', async () => {
+    seedBlob('scoped-account', { access_token: 'fake-oauth-access' });
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(8 * 1024 * 1024 + 1)); }, cancel,
+    }));
+    const result = await fetchSavedOAuthProviderModels(savedProvider('nous'), 'pi', 'scoped-account', () => true,
+      async () => response, undefined, { requireComplete: true });
+    expect(result.ok).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  // #10388 Greptile empty-catalog finding, unit: real saved-OAuth wrapper.
+  // Prior empty-list tests bypassed OAuth. A prefixed/query discovery endpoint
+  // cannot use Magpie hello detection; only complete background emptiness may
+  // clear old sources. Manual import and malformed/incomplete results still fail.
+  it.each([
+    { recovery: true, body: { data: [] }, ok: true },
+    { recovery: false, body: { data: [] }, ok: false },
+    { recovery: true, body: { data: [{}] }, ok: false },
+    { recovery: true, body: { data: [], has_more: true }, ok: false },
+  ])('handles OAuth empty catalog recovery=$recovery body=$body', async ({ recovery, body, ok }) => {
+    seedBlob('empty-oauth', { access_token: 'fake-empty-access' });
+    const provider = savedProvider('nous');
+    provider.routing.pi!.upstream = 'https://gateway.example/prefix/v1';
+    provider.routing.pi!.modelsUrl = 'https://gateway.example/prefix/v1/models?tenant=test';
+    const fetcher = vi.fn(async (_url: RequestInfo | URL) => new Response(JSON.stringify(body)));
+    const result = await fetchSavedOAuthProviderModels(provider, 'pi', 'empty-oauth', () => true, fetcher,
+      undefined, { sourceRecovery: recovery, requireComplete: recovery });
+    expect(result.ok).toBe(ok);
+    if (ok) expect(result.models).toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0][0]).toBe(provider.routing.pi!.modelsUrl);
+  });
+
+  // #9882, unit: the real OAuth wrapper must preserve a late failure deadline
+  // without accepting stale model data. Revalidator mocks missed this wrapper.
+  // Minimal input: generation expires during a 429/503 read; manual reads and
+  // successful stale responses retain their existing AUTH_INVALID-only result.
+  it.each([
+    { status: 429, recovery: true },
+    { status: 503, recovery: true },
+    { status: 429, recovery: false },
+    { status: 200, recovery: true },
+  ])('handles late OAuth $status with recovery=$recovery', async ({ status, recovery }) => {
+    seedBlob('scoped-account', { access_token: 'fake-oauth-access' });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(nowMs);
+    let current = true;
+    try {
+      const result = await fetchSavedOAuthProviderModels(savedProvider('nous'), 'pi', 'scoped-account', () => current,
+        async () => {
+          current = false;
+          return new Response(JSON.stringify({ data: ['stale-model'] }), { status, headers: { 'retry-after': '900' } });
+        }, undefined, { requireComplete: true, sourceRecovery: recovery });
+      expect(result).toEqual({ ok: false, code: 'AUTH_INVALID',
+        ...(recovery && status !== 200 ? { retryAt: nowMs + 900_000 } : {}),
+      });
+    } finally { clock.mockRestore(); }
+  });
 
   it('renews an expiring login before fetching the model list', async () => {
     const provider = savedProvider('nous');
@@ -339,6 +497,75 @@ describe('blob 读写 / has / logout', () => {
 });
 
 describe('临期刷新（单飞）', () => {
+  it.each(['claude-code', 'codex', 'pi'] as const)('waits for the production OAuth route on %s and closes refresh failures locally', async agent => {
+    setActiveCatalog({ version: 't', providers: [{
+      id: 'acme', name: 'Acme', source: 'builtin', agents: [agent],
+      auth: { method: 'oauth', oauth: OAUTH },
+      routing: { [agent]: { upstream: 'https://api.acme.example', authStrategy: 'oauth-token', wireProtocol: 'openai-chat' } },
+      models: { [agent]: [{ id: 'acme-1', name: 'A1', contextWindow: 1000, efforts: [], defaultEffort: null }] },
+    }] });
+    setSessionProvider('oauth-race', 'acme');
+    seedBlob('acme', { access_token: 'fake-expired', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    let release!: (response: Response) => void;
+    fetchResponder = () => new Promise<Response>(resolve => { release = resolve; });
+    setOAuthTokenReader(id => readGenericOAuthAccessToken(id, OAUTH));
+    let resolved = false;
+    const decision = Promise.resolve(resolveSessionRouteDecision('oauth-race', agent, null)).then(value => {
+      resolved = true;
+      return value;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    release(new Response(JSON.stringify({ access_token: 'fake-fresh', expires_in: 3600 })));
+    expect((await decision)?.headerOverride?.authorization).toBe('Bearer fake-fresh');
+
+    seedBlob('acme', { access_token: 'fake-expired', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    fetchResponder = () => new Response('{}', { status: 503 });
+    const failed = await resolveSessionRouteDecision('oauth-race', agent, null);
+    expect(failed?.localHandler).toBeTypeOf('function');
+    expect(failed?.upstreamOverride).toBeUndefined();
+    expect(failed?.headerOverride).toBeUndefined();
+  });
+
+  it('invalidates a session route when the connection changes while awaiting refresh', async () => {
+    setActiveCatalog({ version: 't', providers: [{ id: 'acme', name: 'Acme', source: 'builtin',
+      agents: ['pi'], auth: { method: 'oauth', oauth: OAUTH },
+      routing: { pi: { upstream: 'https://api.acme.example', authStrategy: 'oauth-token', wireProtocol: 'openai-chat' } },
+      models: { pi: [] },
+    }] });
+    setSessionProvider('oauth-config-race', 'acme');
+    let release!: (token: string) => void;
+    setOAuthTokenReader(() => new Promise<string>(resolve => { release = resolve; }));
+    const decision = resolveSessionRouteDecision('oauth-config-race', 'pi', null);
+    await Promise.resolve();
+    const finish = beginProviderRouteMutation('acme');
+    finish.commit();
+    finish();
+    release('fake-new-token');
+    expect((await decision)?.localHandler).toBeTypeOf('function');
+  });
+
+  // #7942: 生产模型发现入口；用挂起的刷新响应验证首个请求的凭证与出站顺序。
+  // 内存存储和 fetch 注入，不访问真实账号、网络或系统钥匙串。
+  it('does not dispatch model discovery until an expired credential refresh completes', async () => {
+    seedBlob('acme', { access_token: 'fake-expired', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    let release!: (response: Response) => void;
+    const refreshing = new Promise<Response>(resolve => { release = resolve; });
+    fetchResponder = url => url === OAUTH.tokenUrl
+      ? refreshing : new Response(JSON.stringify({ data: [{ id: 'test-model' }] }));
+    const discovery = discoverGenericOAuthModels('acme', OAUTH);
+    await Promise.resolve();
+    await Promise.resolve();
+    const beforeRelease = fetchCalls.filter(call => call.url === OAUTH.modelsDiscoveryUrl);
+    release(new Response(JSON.stringify({ access_token: 'fake-fresh', expires_in: 3600 })));
+    await discovery;
+    expect(beforeRelease).toHaveLength(0);
+    expect(fetchCalls.filter(call => call.url === OAUTH.modelsDiscoveryUrl)).toEqual([
+      expect.objectContaining({ headers: expect.objectContaining({ authorization: 'Bearer fake-fresh' }) }),
+    ]);
+  });
+
   it('临期 + refresh_token → 交换新 token 并落盘', async () => {
     seedBlob('acme', { access_token: 'old', refresh_token: 'rt-1', expires_at: nowMs + 1_000 });
     fetchResponder = () =>
@@ -372,14 +599,70 @@ describe('临期刷新（单飞）', () => {
     expect(hasGenericOAuthLogin('acme')).toBe(false);
   });
 
-  it('readCachedGenericOAuthAccessToken：临期时同步返回旧 token 并后台触发刷新', async () => {
-    seedBlob('acme', { access_token: 'old', refresh_token: 'rt-1', expires_at: nowMs + 1_000 });
-    fetchResponder = () =>
-      new Response(JSON.stringify({ access_token: 'new', expires_in: 3600 }), { status: 200 });
-    expect(readCachedGenericOAuthAccessToken('acme', OAUTH)).toBe('old'); // 不阻塞
-    await refreshGenericOAuthIfNeeded('acme', OAUTH); // 排队等后台那次完成（单飞去重）
-    expect(readCachedGenericOAuthAccessToken('acme', OAUTH)).toBe('new');
+  it('cached status reads do not start refresh requests', () => {
+    seedBlob('acme', { access_token: 'fake-old', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    expect(readCachedGenericOAuthAccessToken('acme', OAUTH)).toBe('fake-old');
+    expect(fetchCalls).toHaveLength(0);
   });
+
+  it('shares one successful refresh across concurrent readers and returns the rotated token to all of them', async () => {
+    seedBlob('acme', { access_token: 'fake-old', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    let release!: (response: Response) => void;
+    fetchResponder = () => new Promise<Response>(resolve => { release = resolve; });
+    const requests = Array.from({ length: 8 }, () => readGenericOAuthAccessToken('acme', OAUTH));
+    expect(fetchCalls).toHaveLength(1);
+    release(new Response(JSON.stringify({ access_token: 'fake-fresh', refresh_token: 'fake-rotated', expires_in: 3600 })));
+    expect(await Promise.all(requests)).toEqual(Array(8).fill('fake-fresh'));
+    expect(fetchCalls).toHaveLength(1);
+  });
+
+  it.each([503, 200])('shares a failed refresh (%s) and rejects expired credentials for every waiter', async status => {
+    seedBlob('acme', { access_token: 'fake-old', refresh_token: 'fake-refresh', expires_at: nowMs - 1 });
+    let release!: (response: Response) => void;
+    fetchResponder = () => new Promise<Response>(resolve => { release = resolve; });
+    const requests = Array.from({ length: 8 }, () => readGenericOAuthAccessToken('acme', OAUTH));
+    expect(fetchCalls).toHaveLength(1);
+    release(new Response('{}', { status }));
+    const results = await Promise.allSettled(requests);
+    expect(results.every(result => result.status === 'rejected')).toBe(true);
+    expect(fetchCalls).toHaveLength(1);
+    fetchResponder = () => new Response(JSON.stringify({ access_token: 'fake-recovered', expires_in: 3600 }));
+    await expect(readGenericOAuthAccessToken('acme', OAUTH)).resolves.toBe('fake-recovered');
+    expect(fetchCalls).toHaveLength(2);
+  });
+
+  it.each(['logout', 'reset', 'relogin'] as const)('discards late refresh and cancels the old reader after %s', async action => {
+    seedBlob('acme', { access_token: 'fake-old', refresh_token: 'fake-same-refresh', expires_at: nowMs - 1 });
+    let release!: (response: Response) => void;
+    fetchResponder = () => new Promise<Response>(resolve => { release = resolve; });
+    const request = readGenericOAuthAccessToken('acme', OAUTH);
+    if (action === 'reset') resetGenericOAuthMemoryCache();
+    else logoutGenericOAuth('acme');
+    if (action === 'relogin') seedBlob('acme', {
+      access_token: 'fake-new-login', refresh_token: 'fake-same-refresh', expires_at: nowMs + 3600_000,
+    });
+    release(new Response(JSON.stringify({ access_token: 'fake-late', refresh_token: 'fake-late-refresh', expires_in: 3600 })));
+    await expect(request).rejects.toThrow('provider_oauth_login_changed');
+    expect(readCachedGenericOAuthAccessToken('acme', OAUTH)).toBe(
+      action === 'relogin' ? 'fake-new-login' : action === 'reset' ? 'fake-old' : null,
+    );
+  });
+
+  it('keeps a still-valid credential after a temporary refresh failure, but rejects it at expiry', async () => {
+    seedBlob('acme', { access_token: 'fake-valid', refresh_token: 'fake-refresh', expires_at: nowMs + 1000 });
+    fetchResponder = () => new Response('{}', { status: 503 });
+    await expect(readGenericOAuthAccessToken('acme', OAUTH)).resolves.toBe('fake-valid');
+    nowMs += 1000;
+    await expect(readGenericOAuthAccessToken('acme', OAUTH)).rejects.toThrow('provider_oauth_refresh_failed');
+  });
+
+  it('rejects an expired token without refresh credentials or a descriptor', async () => {
+    seedBlob('acme', { access_token: 'fake-expired', expires_at: nowMs - 1 });
+    await expect(readGenericOAuthAccessToken('acme', OAUTH)).rejects.toThrow('provider_oauth_refresh_failed');
+    await expect(readGenericOAuthAccessToken('acme', undefined)).rejects.toThrow('provider_oauth_refresh_failed');
+    expect(fetchCalls).toHaveLength(0);
+  });
+
 });
 
 describe('登录流与凭证落盘失败', () => {
@@ -888,7 +1171,7 @@ describe('oauth-token 路由分支', () => {
     });
     setSessionProvider('sess-1', 'acme');
     setOAuthTokenReader((id) => (id === 'acme' ? 'at-x' : null));
-    // oauth-token 分支同步返回；await 兼容联合返回类型（provider-oauth-header 分支才是 Promise）。
+    // OAuth 路由统一等待异步 reader。
     const d = await resolveSessionRouteDecision('sess-1', 'claude-code', null);
     expect(d?.headerOverride?.authorization).toBe('Bearer at-x');
     expect(d?.upstreamOverride).toBe('https://api.acme.example');
